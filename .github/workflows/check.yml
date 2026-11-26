@@ -1,44 +1,214 @@
-name: Check padel spaces
+"""
+Padel space checker.
 
-on:
-  schedule:
-    - cron: "*/5 * * * *"
-  workflow_dispatch:
-    inputs:
-      test:
-        description: "Send a test alert only"
-        type: boolean
-        default: false
+Looks at the public Playtomic list page for The Padel Club Gloucester Quays.
+Full sessions disappear from that page, so if a session you want is ON the
+page, it has a free space. When one newly appears, you get a phone alert
+through ntfy with a link that opens the session in the Playtomic app.
+"""
 
-permissions:
-  contents: write
+import json
+import os
+import re
+import sys
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
-concurrency:
-  group: padel-check
-  cancel-in-progress: false
+import requests
+from bs4 import BeautifulSoup
 
-jobs:
-  check:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
+# ----------------------------------------------------------------------
+# SETTINGS (safe to edit)
+# ----------------------------------------------------------------------
+LIST_URL = "https://playtomic.com/clubs/the-padel-club-gloucester-quays/academy/public-classes"
+WEEKS_AHEAD = 4                          # how far ahead to watch
+WATCH_DAYS = {"Tuesday", "Thursday"}     # which days
+WATCH_HOUR, WATCH_MINUTE = 19, 0         # which start time (7pm)
+WATCH_TITLE = "INTERMEDIATE CLUB SESSION"  # text that must be in the title
+SKIP_FILE = "skip_dates.txt"
+STATE_FILE = "state.json"
+# ----------------------------------------------------------------------
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+LONDON = ZoneInfo("Europe/London")
+UUID_RE = re.compile(
+    r"/(?:public-classes|lesson_class)/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
+    re.I,
+)
+DATE_RE = re.compile(
+    r"(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday),?\s+"
+    r"([A-Za-z]+)\s+(\d{1,2})\s*\|\s*(\d{1,2}):(\d{2})"
+)
 
-      - name: Install tools
-        run: pip install requests beautifulsoup4
 
-      - name: Run checker
-        run: python checker.py
-        env:
-          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
-          TEST_ONLY: ${{ inputs.test }}
+def ntfy(topic, title, message, click=None, priority="high", tags="tennis"):
+    headers = {"Title": title, "Priority": priority, "Tags": tags}
+    if click:
+        headers["Click"] = click
+    r = requests.post(
+        f"https://ntfy.sh/{topic}",
+        data=message.encode("utf-8"),
+        headers=headers,
+        timeout=20,
+    )
+    r.raise_for_status()
 
-      - name: Save state
-        run: |
-          git config user.name "padel-checker"
-          git config user.email "padel-checker@users.noreply.github.com"
-          git add state.json
-          git diff --cached --quiet || (git commit -m "Update state" && git push)
+
+def app_link(session_id):
+    return f"https://app.playtomic.com/lesson_class/{session_id}"
+
+
+def read_skip_dates():
+    skips = set()
+    if not os.path.exists(SKIP_FILE):
+        return skips
+    with open(SKIP_FILE, encoding="utf-8") as f:
+        for line in f:
+            line = line.split("#")[0].strip()
+            if line:
+                skips.add(line)
+    return skips
+
+
+def read_state():
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            return set(json.load(f).get("open", []))
+    except (FileNotFoundError, json.JSONDecodeError):
+        return set()
+
+
+def write_state(open_ids):
+    new = json.dumps({"open": sorted(open_ids)}, indent=2) + "\n"
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            if f.read() == new:
+                return
+    except FileNotFoundError:
+        pass
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        f.write(new)
+
+
+def clean(text):
+    return " ".join(text.split())
+
+
+def find_sessions(html):
+    """Return {session_id: card_text} for every session link on the page."""
+    soup = BeautifulSoup(html, "html.parser")
+    found = {}
+    for a in soup.find_all("a", href=True):
+        m = UUID_RE.search(a["href"])
+        if not m:
+            continue
+        sid = m.group(1).lower()
+        node, best = a, ""
+        # Start at the link and climb outwards until we have a card that
+        # contains exactly one date. Stop before it swallows several cards.
+        for _ in range(6):
+            if node is None:
+                break
+            text = clean(node.get_text(" ", strip=True))
+            dates = DATE_RE.findall(text)
+            if len(dates) > 1:
+                break
+            if len(dates) == 1:
+                best = text
+            node = node.parent
+        if best and (sid not in found or len(best) > len(found[sid])):
+            found[sid] = best
+        elif sid not in found:
+            found[sid] = ""
+    return found
+
+
+def parse_when(text, today):
+    m = DATE_RE.search(text)
+    if not m:
+        return None
+    weekday, month, day, hour, minute = m.groups()
+    try:
+        month_num = datetime.strptime(month[:3], "%b").month
+    except ValueError:
+        return None
+    year = today.year
+    candidate = date(year, month_num, int(day))
+    if candidate < today - timedelta(days=60):
+        candidate = date(year + 1, month_num, int(day))
+    when = datetime(candidate.year, candidate.month, candidate.day,
+                    int(hour), int(minute), tzinfo=LONDON)
+    return weekday, when
+
+
+def main():
+    topic = os.environ.get("NTFY_TOPIC", "").strip()
+    if not topic:
+        print("ERROR: NTFY_TOPIC secret is not set.")
+        return 1
+
+    # Test mode: just prove the phone alert works.
+    if os.environ.get("TEST_ONLY", "").lower() == "true":
+        ntfy(topic, "Test alert",
+             "If you can see this, your padel checker can reach your phone. "
+             "Tapping it opens the 3 Dec session.",
+             click=app_link("63c9cfc5-b007-4f6f-a84d-7472d32f34f6"))
+        print("Test alert sent.")
+        return 0
+
+    now = datetime.now(LONDON)
+    today = now.date()
+    horizon = today + timedelta(weeks=WEEKS_AHEAD)
+    skips = read_skip_dates()
+
+    resp = requests.get(
+        LIST_URL,
+        headers={"User-Agent": "Mozilla/5.0 (personal padel space checker)"},
+        timeout=30,
+    )
+    resp.raise_for_status()
+    sessions = find_sessions(resp.text)
+    print(f"Found {len(sessions)} session links on the page.")
+
+    if not sessions:
+        print("ERROR: no session links found. The page layout may have changed.")
+        return 1
+
+    matches = {}
+    for sid, text in sessions.items():
+        parsed = parse_when(text, today)
+        if not parsed:
+            print(f"  (could not read date) {sid}: {text[:80]}")
+            continue
+        weekday, when = parsed
+        print(f"  {when:%a %d %b %H:%M} | {text[:70]}")
+        if weekday not in WATCH_DAYS:
+            continue
+        if (when.hour, when.minute) != (WATCH_HOUR, WATCH_MINUTE):
+            continue
+        if WATCH_TITLE not in text.upper():
+            continue
+        if when <= now or when.date() > horizon:
+            continue
+        if when.date().isoformat() in skips:
+            print(f"    -> skipped (in {SKIP_FILE})")
+            continue
+        matches[sid] = when
+
+    previous = read_state()
+    newly_open = {sid: w for sid, w in matches.items() if sid not in previous}
+
+    for sid, when in sorted(newly_open.items(), key=lambda kv: kv[1]):
+        label = f"{when:%a} {when.day} {when:%b} {when:%H:%M}"
+        ntfy(topic, f"Space free: {label}",
+             f"Intermediate Club Session on {label} has a free space. "
+             "Tap to open it in Playtomic.",
+             click=app_link(sid))
+        print(f"ALERT sent for {label}")
+
+    write_state(set(matches))
+    print(f"Matching sessions with space: {len(matches)}; new alerts: {len(newly_open)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
