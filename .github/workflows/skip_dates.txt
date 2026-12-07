@@ -1,3 +1,0 @@
-# Dates you are already booked on, one per line, written YYYY-MM-DD
-# Lines starting with # are ignored. Example (remove the # to use it):
-# 2026-12-01
